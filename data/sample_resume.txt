@@ -1,0 +1,11 @@
+Jane Doe
+AI/ML student focused on Python, FastAPI, Streamlit, SQL, and evaluation.
+
+Projects
+- Built a RAG document assistant with Python, OpenAI API, FAISS retrieval, and Streamlit UI.
+- Implemented an NLP evaluation dashboard using transformers and pytest metrics.
+- Developed a FastAPI service with SQLite storage and GitHub Actions tests.
+
+Skills
+Python, SQL, FastAPI, Streamlit, OpenAI, RAG, retrieval, transformers, evaluation, testing, GitHub.
+
