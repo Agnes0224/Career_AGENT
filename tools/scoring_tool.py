@@ -216,3 +216,96 @@ def reflect_search_quality(evaluated_projects: list[dict], memory_context: dict 
         "summary": "Search quality acceptable." if not flags else "Search quality needs retry: " + ", ".join(flags),
         "signals": signals,
     }
+
+
+def build_project_search_supervisor_signal(
+    evaluated_projects: list[dict],
+    reflection: dict,
+    candidate_count: int,
+    status: str = "completed",
+) -> dict:
+    """Convert project search evidence into a compact supervisor decision signal."""
+    if status == "failed":
+        return {
+            "status": "failed",
+            "quality_level": "failed",
+            "candidate_count": candidate_count,
+            "evaluated_count": len(evaluated_projects),
+            "top_score": 0,
+            "average_score": 0,
+            "minimum_viable_project_found": False,
+            "blocking_issues": list(reflection.get("flags", [])) or ["github_api_error"],
+            "recoverable_issues": [],
+            "recommended_route": "final_report_with_error",
+            "top_projects_snapshot": [],
+        }
+
+    if not evaluated_projects:
+        return {
+            "status": status,
+            "quality_level": "failed",
+            "candidate_count": candidate_count,
+            "evaluated_count": 0,
+            "top_score": 0,
+            "average_score": 0,
+            "minimum_viable_project_found": False,
+            "blocking_issues": list(reflection.get("flags", [])) or ["no_projects_found"],
+            "recoverable_issues": [],
+            "recommended_route": "retry_search",
+            "top_projects_snapshot": [],
+        }
+
+    top_score = max(project.get("final_score", 0) for project in evaluated_projects)
+    average_score = sum(project.get("final_score", 0) for project in evaluated_projects) / len(evaluated_projects)
+    flags = list(reflection.get("flags", []))
+    blocking = [flag for flag in flags if flag in {"no_projects_found", "readme_too_empty", "top_score_too_low"}]
+    recoverable = [flag for flag in flags if flag not in set(blocking)]
+    minimum_viable = top_score >= 6.0 and "top_score_too_low" not in flags
+
+    if reflection.get("quality_score", 0) >= 8 and top_score >= 7.5 and not flags:
+        quality_level = "excellent"
+        recommended_route = "proceed_with_risk_disclosure"
+    elif not flags and minimum_viable:
+        quality_level = "acceptable"
+        recommended_route = "proceed_with_risk_disclosure"
+    elif minimum_viable:
+        quality_level = "usable_with_risks"
+        recommended_route = "proceed_with_risk_disclosure"
+    else:
+        quality_level = "poor_retryable"
+        recommended_route = "retry_search"
+
+    return {
+        "status": status,
+        "quality_level": quality_level,
+        "candidate_count": candidate_count,
+        "evaluated_count": len(evaluated_projects),
+        "top_score": round(top_score, 2),
+        "average_score": round(average_score, 2),
+        "minimum_viable_project_found": minimum_viable,
+        "blocking_issues": blocking,
+        "recoverable_issues": recoverable,
+        "recommended_route": recommended_route,
+        "top_projects_snapshot": [_supervisor_project_snapshot(project) for project in evaluated_projects[:3]],
+    }
+
+
+def _supervisor_project_snapshot(project: dict) -> dict:
+    risks = []
+    if project.get("course_like_risk", {}).get("is_course_like"):
+        risks.append("course_like")
+    if project.get("duplicate_resume_risk"):
+        risks.append("duplicate_resume")
+    memory_penalty = project.get("memory_penalty", {})
+    if memory_penalty.get("previously_recommended"):
+        risks.append("previously_recommended")
+    if memory_penalty.get("rejected"):
+        risks.append("previously_rejected")
+    if "repository appears stale" in project.get("evaluation_reason", ""):
+        risks.append("stale_repo")
+    return {
+        "name": project.get("full_name") or project.get("name"),
+        "score": project.get("final_score", 0),
+        "covered_gaps": project.get("covered_skill_gaps", []),
+        "risks": risks,
+    }

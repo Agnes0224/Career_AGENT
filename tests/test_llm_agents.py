@@ -1,6 +1,6 @@
 from agents import career_strategy_agent as strategy_module
 from agents import project_agent as project_module
-from core.supervisor import decide_next_action
+from core import supervisor as supervisor_module
 from tools.llm_tool import LLMResult
 
 
@@ -417,12 +417,182 @@ def test_deterministic_strategy_fallback_without_dashscope_key(monkeypatch):
     assert result["career_strategy"]["resume_bullets"]
 
 
-def test_supervisor_does_not_repeat_project_agent_after_internal_exhaustion():
+def test_llm_supervisor_valid_action_directly_routes(monkeypatch):
+    def fake_qwen(*args, **kwargs):
+        return LLMResult(
+            ok=True,
+            data={
+                "next_action": "FINAL_REPORT",
+                "reason": "Enough information for a conservative report.",
+                "confidence": 0.9,
+                "risk_flags": ["manual_stop"],
+                "agent_instructions": {},
+                "expected_state_change": "Assemble final report.",
+            },
+        )
+
     state = _state()
-    state["evaluated_projects"] = [_project("candidate", score=4.0)]
-    state["quality_flags"] = {
-        "project_agent_exhausted": True,
-        "project_search": {"is_low_quality": True},
+    monkeypatch.setattr(supervisor_module, "call_qwen_json", fake_qwen)
+
+    result = supervisor_module.supervisor_node(state)
+
+    assert result["next_action"] == "FINAL_REPORT"
+    trace = result["quality_flags"]["supervisor_decision_trace"][-1]
+    assert trace["source"] == "llm"
+    assert trace["llm_action"] == "FINAL_REPORT"
+    assert trace["decision_failure_reason"] is None
+
+
+def test_llm_supervisor_invalid_action_fails_closed(monkeypatch):
+    monkeypatch.setattr(
+        supervisor_module,
+        "call_qwen_json",
+        lambda *args, **kwargs: LLMResult(
+            ok=True,
+            data={
+                "next_action": "INVENT_TOOL",
+                "reason": "Bad action.",
+                "confidence": 0.95,
+                "risk_flags": [],
+                "agent_instructions": {},
+                "expected_state_change": "Invalid.",
+            },
+        ),
+    )
+
+    result = supervisor_module.supervisor_node(_state())
+
+    assert result["next_action"] == "FINAL_REPORT"
+    assert result["quality_flags"]["supervisor_decision_failed"] is True
+    assert "Invalid supervisor action" in result["quality_flags"]["supervisor_decision_trace"][-1]["decision_failure_reason"]
+
+
+def test_llm_supervisor_low_confidence_fails_closed(monkeypatch):
+    monkeypatch.setattr(
+        supervisor_module,
+        "call_qwen_json",
+        lambda *args, **kwargs: LLMResult(
+            ok=True,
+            data={
+                "next_action": "FINAL_REPORT",
+                "reason": "Unsure.",
+                "confidence": 0.4,
+                "risk_flags": [],
+                "agent_instructions": {},
+                "expected_state_change": "Maybe stop.",
+            },
+        ),
+    )
+
+    result = supervisor_module.supervisor_node(_state())
+
+    assert result["next_action"] == "FINAL_REPORT"
+    assert "confidence below threshold" in result["quality_flags"]["supervisor_decision_trace"][-1]["decision_failure_reason"]
+
+
+def test_llm_supervisor_guardrail_blocks_memory_before_strategy(monkeypatch):
+    monkeypatch.setattr(
+        supervisor_module,
+        "call_qwen_json",
+        lambda *args, **kwargs: LLMResult(
+            ok=True,
+            data={
+                "next_action": "UPDATE_MEMORY",
+                "reason": "Premature persistence.",
+                "confidence": 0.9,
+                "risk_flags": [],
+                "agent_instructions": {},
+                "expected_state_change": "Save memory.",
+            },
+        ),
+    )
+
+    result = supervisor_module.supervisor_node(_state())
+
+    assert result["next_action"] == "FINAL_REPORT"
+    assert "before career_strategy" in result["quality_flags"]["supervisor_decision_trace"][-1]["decision_failure_reason"]
+
+
+def test_project_search_supervisor_signal_usable_with_risks(monkeypatch):
+    def fake_search(queries, per_query, include_readme):
+        return [_project("candidate", score=7.0)]
+
+    def fake_reflect(evaluated, memory):
+        return {
+            "is_low_quality": True,
+            "quality_score": 5.8,
+            "flags": ["mostly_course_assignments"],
+            "summary": "risky but usable",
+        }
+
+    risky = _project("candidate", score=6.4)
+    risky["course_like_risk"] = {"is_course_like": True, "signals": ["course"], "risk_level": "medium"}
+    monkeypatch.setattr(project_module, "search_projects", fake_search)
+    monkeypatch.setattr(project_module, "evaluate_project", lambda project, *_: risky)
+    monkeypatch.setattr(project_module, "reflect_search_quality", fake_reflect)
+    monkeypatch.setattr(project_module, "call_qwen_json", lambda *args, **kwargs: LLMResult(ok=False, error="unused"))
+
+    result = project_module.project_agent(_state())
+    signal = result["quality_flags"]["project_search_supervisor_signal"]
+
+    assert signal["quality_level"] == "usable_with_risks"
+    assert signal["minimum_viable_project_found"] is True
+    assert signal["recoverable_issues"] == ["mostly_course_assignments"]
+
+
+def test_project_agent_uses_supervisor_query_instruction():
+    queries = project_module.generate_github_queries(
+        [{"skill": "rag"}],
+        "AI Agent Intern",
+        instruction={
+            "focus_skills": ["evaluation", "langgraph"],
+            "avoid_patterns": ["tutorial"],
+            "search_strategy": "recent portfolio",
+        },
+    )
+
+    joined = " ".join(queries).lower()
+    assert "evaluation" in joined
+    assert "langgraph" in joined
+    assert "recent portfolio" in joined
+    assert "-tutorial" in joined
+
+
+def test_career_strategy_context_includes_supervisor_instruction():
+    state = _state()
+    state["evaluated_projects"] = [_project("candidate", score=8.0)]
+    state["agent_instructions"] = {
+        "career_strategy": {
+            "strategy_mode": "use_best_available_with_risk_disclosure",
+            "must_address_risks": ["mostly_course_assignments"],
+            "preferred_decision": "fork_and_modify_new_github_project",
+            "completion_standard_focus": ["manual validation"],
+        }
     }
 
-    assert decide_next_action(state) == "GENERATE_CAREER_STRATEGY"
+    context = strategy_module.build_compact_strategy_context(state)
+
+    instruction = context["supervisor_strategy_instruction"]
+    assert instruction["strategy_mode"] == "use_best_available_with_risk_disclosure"
+    assert instruction["must_address_risks"] == ["mostly_course_assignments"]
+    assert instruction["completion_standard_focus"] == ["manual validation"]
+
+
+def test_deterministic_strategy_respects_supervisor_instruction():
+    state = _state()
+    state["evaluated_projects"] = [_project("candidate", score=8.0)]
+    state["agent_instructions"] = {
+        "career_strategy": {
+            "strategy_mode": "use_best_available_with_risk_disclosure",
+            "must_address_risks": ["mostly_course_assignments"],
+            "preferred_decision": "upgrade_existing_project",
+            "completion_standard_focus": ["manual validation"],
+        }
+    }
+
+    strategy = strategy_module.build_deterministic_strategy(state)
+
+    assert strategy["decision"] == "upgrade_existing_project"
+    assert "Supervisor strategy mode" in strategy["rationale"]
+    assert any("mostly_course_assignments" in risk for risk in strategy["risks"])
+    assert any("manual validation" in item for item in strategy["completion_standard"])

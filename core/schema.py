@@ -42,6 +42,7 @@ class CareerAgentState(TypedDict, total=False):
     quality_flags: dict
     retry_count: dict
     next_action: str
+    agent_instructions: dict
     messages: list[dict]
 
 
@@ -51,6 +52,7 @@ def ensure_state_defaults(state: CareerAgentState) -> CareerAgentState:
     state.setdefault("user_feedback", None)
     state.setdefault("quality_flags", {})
     state.setdefault("retry_count", {})
+    state.setdefault("agent_instructions", {})
     state.setdefault("messages", [])
     state.setdefault("github_queries", [])
     state.setdefault("candidate_projects", [])
@@ -64,4 +66,3 @@ def add_message(state: CareerAgentState, role: str, content: str) -> CareerAgent
     ensure_state_defaults(state)
     state["messages"].append({"role": role, "content": content})
     return state
-

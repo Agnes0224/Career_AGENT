@@ -265,6 +265,44 @@ def _render_llm_status(report: dict) -> None:
         st.info(f"Deterministic strategy fallback used: {fallback_reason}")
 
 
+def _render_llm_supervisor(report: dict) -> None:
+    st.subheader("LLM Supervisor")
+    quality = report.get("quality_flags", {})
+    trace = quality.get("supervisor_decision_trace", [])
+    signal = quality.get("project_search_supervisor_signal", {})
+    instructions = quality.get("agent_instructions", {})
+
+    cols = st.columns(4)
+    cols[0].metric("Mode", quality.get("supervisor_mode", "llm_direct_no_rule_fallback"))
+    cols[1].metric("Decision failed", "Yes" if quality.get("supervisor_decision_failed") else "No")
+    cols[2].metric("Search quality", signal.get("quality_level", "N/A"))
+    cols[3].metric("Recommended route", signal.get("recommended_route", "N/A"))
+
+    if trace:
+        st.dataframe(
+            [
+                {
+                    "step": index,
+                    "source": item.get("source"),
+                    "llm_action": item.get("llm_action"),
+                    "final_action": item.get("final_action"),
+                    "confidence": item.get("confidence"),
+                    "decision_failure_reason": item.get("decision_failure_reason"),
+                }
+                for index, item in enumerate(trace, start=1)
+            ],
+            width="stretch",
+        )
+    else:
+        st.info("No LLM supervisor trace was captured.")
+
+    with st.expander("Supervisor signal and instructions"):
+        st.markdown("**Project search supervisor signal**")
+        st.json(signal)
+        st.markdown("**Agent instructions**")
+        st.json(instructions)
+
+
 def _render_agent_traces(report: dict) -> None:
     st.subheader("Expert agent traces")
     quality = report.get("quality_flags", {})
@@ -386,6 +424,7 @@ if st.button("Evaluate projects", type="primary"):
 
     top_projects = report.get("top_projects", [])
     _render_llm_status(report)
+    _render_llm_supervisor(report)
     _render_project_recommendations(top_projects)
     _render_career_strategy(report.get("career_strategy", {}))
     _render_search_reflection(report)

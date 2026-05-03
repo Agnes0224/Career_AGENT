@@ -122,14 +122,20 @@ def build_deterministic_strategy(state: CareerAgentState) -> dict:
     """Build the reliable fallback strategy without LLM calls."""
     evaluated = state.get("evaluated_projects", [])
     user_projects = state.get("user_profile", {}).get("projects", [])
+    instruction = state.get("agent_instructions", {}).get("career_strategy", {})
     best_project = evaluated[0] if evaluated else {}
     should_upgrade_existing = bool(user_projects) and (
         not best_project or best_project.get("final_score", 0) < 6.0
     )
     decision = "upgrade_existing_project" if should_upgrade_existing else "fork_and_modify_new_github_project"
+    preferred_decision = instruction.get("preferred_decision")
+    if preferred_decision in {"upgrade_existing_project", "fork_and_modify_new_github_project"}:
+        decision = preferred_decision
     selected = best_project
     selected_name = selected.get("full_name") or selected.get("name") or "No selected project"
     risks = []
+    for risk in _top_items(instruction.get("must_address_risks", []), 5):
+        risks.append(f"Supervisor risk to address: {risk}.")
     if selected.get("course_like_risk", {}).get("is_course_like"):
         risks.append("Selected repository has course-like or tutorial signals; validate depth before committing.")
     if selected.get("memory_penalty", {}).get("previously_recommended"):
@@ -139,21 +145,30 @@ def build_deterministic_strategy(state: CareerAgentState) -> dict:
     if not risks:
         risks.append("README- and metadata-based scoring should be manually validated before investing time.")
 
+    completion_standard = [
+        "Project runs locally from documented setup steps.",
+        "Core workflow has tests or evaluation examples.",
+        "README explains architecture, modifications, metrics, and limitations.",
+    ]
+    for focus in _top_items(instruction.get("completion_standard_focus", []), 5):
+        completion_standard.append(f"Completion evidence covers supervisor focus: {focus}.")
+
+    rationale_prefix = ""
+    strategy_mode = instruction.get("strategy_mode")
+    if strategy_mode:
+        rationale_prefix = f"Supervisor strategy mode: {strategy_mode}. "
+
     return CareerStrategyOutput(
         decision=decision,
         selected_project=selected_name,
-        rationale=(
+        rationale=rationale_prefix + (
             "Best available match to target role gaps; avoids rejected repositories through memory context; "
             "prioritizes changes that can be completed in 1-2 weeks."
             if selected
             else "No strong GitHub candidate was available, so this strategy focuses on improving an existing project."
         ),
         roadmap_1_2_weeks=_build_roadmap(selected, state.get("skill_gaps", [])),
-        completion_standard=[
-            "Project runs locally from documented setup steps.",
-            "Core workflow has tests or evaluation examples.",
-            "README explains architecture, modifications, metrics, and limitations.",
-        ],
+        completion_standard=completion_standard,
         resume_bullets=_resume_bullets(selected, state.get("skill_gaps", [])),
         interview_followups=_interview_questions(selected, state.get("skill_gaps", [])),
         risks=risks,
@@ -258,6 +273,7 @@ def build_compact_strategy_context(state: CareerAgentState, project_limit: int =
     user_projects = _top_items(user_profile.get("projects", []), 5 if not aggressive else 3)
     memory = state.get("memory_context", {})
     search_reflection = state.get("quality_flags", {}).get("project_search", {})
+    strategy_instruction = state.get("agent_instructions", {}).get("career_strategy", {})
 
     return {
         "target_role": state.get("target_role", ""),
@@ -284,6 +300,12 @@ def build_compact_strategy_context(state: CareerAgentState, project_limit: int =
             "quality_score": search_reflection.get("quality_score"),
             "flags": _top_items(search_reflection.get("flags", []), 8),
             "summary": _truncate_text(search_reflection.get("summary", ""), 260 if not aggressive else 160),
+        },
+        "supervisor_strategy_instruction": {
+            "strategy_mode": strategy_instruction.get("strategy_mode"),
+            "must_address_risks": _top_items(strategy_instruction.get("must_address_risks", []), 8),
+            "preferred_decision": strategy_instruction.get("preferred_decision"),
+            "completion_standard_focus": _top_items(strategy_instruction.get("completion_standard_focus", []), 8),
         },
         "memory_preference_summary": {
             "recommended_repo_count": len(memory.get("recommended_repo_urls", [])),
