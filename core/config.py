@@ -41,6 +41,6 @@ DASHSCOPE_API_KEY = (
 )
 QWEN_ENABLED = os.getenv("QWEN_ENABLED", "1").lower() not in {"0", "false", "no"} and bool(DASHSCOPE_API_KEY)
 QWEN_BASE_URL = os.getenv("QWEN_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
-QWEN_MODEL = os.getenv("QWEN_MODEL", "qwen-plus")
+QWEN_MODEL = os.getenv("QWEN_MODEL", "qwen3.5-plus")
 QWEN_TIMEOUT_SECONDS = float(os.getenv("QWEN_TIMEOUT_SECONDS", "60"))
 QWEN_TEMPERATURE = float(os.getenv("QWEN_TEMPERATURE", "0.2"))

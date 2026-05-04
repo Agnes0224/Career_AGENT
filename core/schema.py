@@ -17,6 +17,7 @@ SUPERVISOR_ACTIONS = [
 class CareerAgentState(TypedDict, total=False):
     # raw inputs
     resume_text: str
+    resume_input_metadata: dict
     jd_texts: list[str]
     target_role: str
 
@@ -27,6 +28,7 @@ class CareerAgentState(TypedDict, total=False):
     # parsed info
     user_profile: dict
     jd_requirements: dict
+    skill_priorities: list[dict]
     skill_gaps: list[dict]
 
     # github projects
@@ -49,6 +51,7 @@ class CareerAgentState(TypedDict, total=False):
 def ensure_state_defaults(state: CareerAgentState) -> CareerAgentState:
     """Populate optional control fields so nodes can update state safely."""
     state.setdefault("memory_context", {})
+    state.setdefault("resume_input_metadata", {})
     state.setdefault("user_feedback", None)
     state.setdefault("quality_flags", {})
     state.setdefault("retry_count", {})
@@ -57,6 +60,7 @@ def ensure_state_defaults(state: CareerAgentState) -> CareerAgentState:
     state.setdefault("github_queries", [])
     state.setdefault("candidate_projects", [])
     state.setdefault("evaluated_projects", [])
+    state.setdefault("skill_priorities", [])
     state.setdefault("skill_gaps", [])
     return state
 

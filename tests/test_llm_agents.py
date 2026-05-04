@@ -1,7 +1,10 @@
 from agents import career_strategy_agent as strategy_module
+from agents import info_parser_agent as info_module
 from agents import project_agent as project_module
 from core import supervisor as supervisor_module
 from tools.llm_tool import LLMResult
+from tools.resume_tool import compute_skill_gaps, compute_skill_priorities
+from tools.skill_normalizer import canonicalize_skill, canonicalize_skill_list
 
 
 def _state():
@@ -29,9 +32,271 @@ def _project(name="repo", score=7.0):
         "forks_count": 1,
         "final_score": score,
         "covered_skill_gaps": ["langgraph"],
-        "subscores": {"skill_gap_coverage": 5},
+        "subscores": {
+            "skill_gap_coverage": 5,
+            "resume_differentiation": 7,
+            "modification_potential": 6,
+            "feasibility": 8,
+            "interview_defensibility": 6.7,
+            "repo_quality": 5,
+        },
         "course_like_risk": {"is_course_like": False, "signals": [], "risk_level": "low"},
     }
+
+
+def _info_parser_payload():
+    return {
+        "user_profile": {
+            "skills": [
+                {
+                    "name": "LangGraph",
+                    "category": "agent_framework",
+                    "evidence": ["Implemented a LangGraph supervisor workflow."],
+                    "proficiency_signal": "project_used",
+                    "source_project": "Career Agent",
+                },
+                {
+                    "name": "Qwen",
+                    "category": "llm",
+                    "evidence": ["Used DashScope-compatible Qwen JSON calls."],
+                    "proficiency_signal": "project_used",
+                    "source_project": "Career Agent",
+                },
+            ],
+            "projects": [
+                {
+                    "name": "智能职业项目评估系统",
+                    "description": "基于 LangGraph 的多智能体系统，用于评估 GitHub 项目是否适合 AI Agent 实习岗位。",
+                    "role": "独立开发者",
+                    "problem": "候选人难以判断开源项目是否能补足岗位技能缺口。",
+                    "technical_stack": ["LangGraph", "Qwen", "SQLite", "Streamlit"],
+                    "agent_patterns": ["supervisor", "reflection", "bounded_react"],
+                    "responsibilities": ["设计状态图", "实现项目评分", "生成职业策略"],
+                    "achievements": ["完成 LLM-powered supervisor"],
+                    "metrics": [],
+                    "difficulty": ["结构化 JSON 校验", "搜索质量反思"],
+                    "skills_demonstrated": ["LangGraph", "Qwen", "SQLite"],
+                    "maturity": "portfolio",
+                    "resume_value": "strong",
+                }
+            ],
+            "profile_summary": "AI Agent project builder.",
+            "experience_signals": {"has_agent_project": True},
+            "parse_quality": {"confidence": 0.9},
+            "raw_length": 0,
+        },
+        "jd_requirements": {
+            "total_jds": 1,
+            "required_skills": [
+                {
+                    "skill": "LangGraph",
+                    "category": "agent_framework",
+                    "frequency": 1.0,
+                    "importance": "core",
+                    "evidence": ["Role asks for LangGraph."],
+                    "role_relevance": "Required for agent workflow orchestration.",
+                    "count": 1,
+                },
+                {
+                    "skill": "RAG",
+                    "category": "retrieval",
+                    "frequency": 1.0,
+                    "importance": "core",
+                    "evidence": ["Role asks for RAG."],
+                    "role_relevance": "Required for retrieval systems.",
+                    "count": 1,
+                },
+            ],
+            "responsibility_patterns": ["Build agent workflows"],
+            "preferred_project_signals": ["Evaluation-driven agent project"],
+            "top_skills": ["LangGraph", "RAG"],
+        },
+    }
+
+
+def test_info_parser_llm_structured_success(monkeypatch):
+    monkeypatch.setattr(
+        info_module,
+        "call_qwen_json",
+        lambda *args, **kwargs: LLMResult(ok=True, data=_info_parser_payload()),
+    )
+    state = _state()
+    state["resume_text"] = "智能职业项目评估系统：基于 LangGraph 的多智能体系统。"
+
+    result = info_module.info_parser_agent(state)
+
+    assert result["quality_flags"]["resume_parser_mode"] == "llm_only"
+    assert result["quality_flags"]["resume_parser_fallback_used"] is False
+    assert result["user_profile"]["projects"][0]["name"] == "智能职业项目评估系统"
+    assert result["user_profile"]["projects"][0]["agent_patterns"] == ["supervisor", "reflection", "bounded_react"]
+    assert result["skill_priorities"][0]["skill"] == "RAG"
+    assert result["skill_priorities"][0]["priority_type"] == "missing"
+    assert result["skill_gaps"][0]["skill"] == "RAG"
+
+
+def test_info_parser_payload_includes_pdf_metadata(monkeypatch):
+    captured = {}
+
+    def fake_qwen(task, system_prompt, payload, **kwargs):
+        captured["payload"] = payload
+        return LLMResult(ok=True, data=_info_parser_payload())
+
+    monkeypatch.setattr(info_module, "call_qwen_json", fake_qwen)
+    state = _state()
+    state["resume_input_metadata"] = {
+        "input_type": "pdf",
+        "page_count": 2,
+        "char_count": 1200,
+        "empty_pages": 1,
+        "extraction_warning": "1 PDF page(s) had no extractable text.",
+    }
+
+    result = info_module.info_parser_agent(state)
+
+    assert result["quality_flags"]["info_parsed"] is True
+    assert captured["payload"]["resume_input_metadata"]["input_type"] == "pdf"
+    assert any("layout artifacts" in note for note in captured["payload"]["extraction_notes"])
+    assert any("1 PDF page" in note for note in captured["payload"]["extraction_notes"])
+
+
+def test_info_parser_llm_failure_does_not_keyword_fallback(monkeypatch):
+    monkeypatch.setattr(
+        info_module,
+        "call_qwen_json",
+        lambda *args, **kwargs: LLMResult(ok=False, error="Qwen disabled or DASHSCOPE_API_KEY is not set."),
+    )
+    state = _state()
+    state["resume_text"] = "Python LangGraph RAG project"
+
+    result = info_module.info_parser_agent(state)
+
+    assert result["user_profile"] == {}
+    assert result["jd_requirements"] == {}
+    assert result["skill_priorities"] == []
+    assert result["skill_gaps"] == []
+    assert result["quality_flags"]["info_parsed"] is False
+    assert result["quality_flags"]["resume_parser_fallback_used"] is False
+    assert "DASHSCOPE_API_KEY" in result["quality_flags"]["info_parse_error"]
+
+
+def test_compute_skill_gaps_handles_structured_skill_objects():
+    gaps = compute_skill_gaps(
+        {"skills": [{"name": "LangGraph"}, {"name": "Qwen"}]},
+        {
+            "required_skills": [
+                {"skill": "LangGraph", "frequency": 1.0, "importance": "core", "category": "agent"},
+                {"skill": "RAG", "frequency": 0.8, "importance": "core", "category": "retrieval"},
+            ]
+        },
+    )
+
+    assert len(gaps) == 1
+    assert gaps[0]["skill"] == "RAG"
+    assert gaps[0]["category"] == "retrieval"
+
+
+def test_compute_skill_priorities_ranks_frequency_and_resume_strength():
+    priorities = compute_skill_priorities(
+        {
+            "skills": [
+                {"name": "RAG", "evidence": ["Listed in skills"]},
+                {"name": "LangGraph", "evidence": ["Built with LangGraph"], "source_project": "Agent Platform"},
+            ],
+            "projects": [
+                {
+                    "name": "Agent Platform",
+                    "technical_stack": ["LangGraph"],
+                    "responsibilities": ["Designed graph workflow"],
+                    "achievements": ["Shipped supervisor"],
+                    "difficulty": ["State management"],
+                },
+                {"name": "RAG Demo", "technical_stack": ["RAG"]},
+            ],
+        },
+        {
+            "required_skills": [
+                {"skill": "Docker", "frequency": 1.0, "importance": "core", "category": "infra"},
+                {"skill": "RAG", "frequency": 1.0, "importance": "core", "category": "retrieval"},
+                {"skill": "SQL", "frequency": 0.3, "importance": "supporting", "category": "data"},
+                {"skill": "LangGraph", "frequency": 1.0, "importance": "core", "category": "agent"},
+            ]
+        },
+    )
+
+    by_skill = {item["skill"]: item for item in priorities}
+    assert by_skill["Docker"]["resume_status"] == "missing"
+    assert by_skill["Docker"]["priority_type"] == "missing"
+    assert by_skill["RAG"]["resume_status"] == "present_weak"
+    assert by_skill["RAG"]["priority_type"] == "needs_depth"
+    assert by_skill["LangGraph"]["resume_status"] == "present_strong"
+    assert by_skill["LangGraph"]["priority_type"] == "maintain_strength"
+    assert by_skill["Docker"]["priority_score"] > by_skill["RAG"]["priority_score"] > by_skill["SQL"]["priority_score"]
+
+
+def test_skill_normalizer_canonicalizes_rag_aliases():
+    skills = canonicalize_skill_list(["RAG", "Retrieval-Augmented Generation", "检索增强生成"])
+
+    assert len(skills) == 1
+    assert skills[0]["canonical_skill"] == "RAG"
+    assert '"retrieval augmented generation"' in skills[0]["query_terms"]
+
+
+def test_compute_skill_priorities_merges_jd_aliases():
+    priorities = compute_skill_priorities(
+        {"skills": [], "projects": []},
+        {
+            "required_skills": [
+                {"skill": "RAG", "frequency": 0.6, "importance": "supporting", "evidence": ["RAG required"]},
+                {
+                    "skill": "Retrieval-Augmented Generation",
+                    "frequency": 0.5,
+                    "importance": "core",
+                    "evidence": ["Retrieval required"],
+                },
+            ]
+        },
+    )
+
+    rag_items = [item for item in priorities if item["canonical_skill"] == "RAG"]
+    assert len(rag_items) == 1
+    assert rag_items[0]["jd_frequency"] == 1.0
+    assert rag_items[0]["jd_importance"] == "core"
+    assert rag_items[0]["priority_type"] == "missing"
+
+
+def test_compute_skill_priorities_matches_chinese_resume_alias_to_english_jd():
+    priorities = compute_skill_priorities(
+        {
+            "skills": [],
+            "projects": [
+                {
+                    "name": "Knowledge Assistant",
+                    "technical_stack": ["检索增强生成"],
+                    "responsibilities": ["Built retrieval workflow"],
+                    "achievements": ["Answered domain questions"],
+                }
+            ],
+        },
+        {"required_skills": [{"skill": "RAG", "frequency": 1.0, "importance": "core", "category": "retrieval"}]},
+    )
+
+    assert priorities[0]["canonical_skill"] == "RAG"
+    assert priorities[0]["resume_status"] == "present_strong"
+    assert priorities[0]["priority_type"] == "maintain_strength"
+    assert compute_skill_gaps({"projects": [{"technical_stack": ["检索增强生成"]}]}, {"required_skills": [{"skill": "RAG", "frequency": 1.0}]}) == []
+
+
+def test_unknown_skill_survives_priority_and_query_generation():
+    priorities = compute_skill_priorities(
+        {"skills": [], "projects": []},
+        {"required_skills": [{"skill": "GraphRerankerX", "frequency": 0.8, "importance": "core"}]},
+    )
+
+    assert priorities[0]["skill"] == "GraphRerankerX"
+    assert priorities[0]["canonical_skill"] == "GraphRerankerX"
+    assert priorities[0]["query_terms"] == ["GraphRerankerX"]
+    queries = project_module.generate_github_queries(priorities, "AI Agent Intern")
+    assert "GraphRerankerX" in " ".join(queries)
 
 
 def test_project_agent_refines_queries_after_low_quality(monkeypatch):
@@ -540,6 +805,124 @@ def test_project_search_supervisor_signal_usable_with_risks(monkeypatch):
     assert signal["recoverable_issues"] == ["mostly_course_assignments"]
 
 
+def test_project_comparison_high_duplicate_lowers_differentiation(monkeypatch):
+    def fake_search(queries, per_query, include_readme):
+        return [_project("candidate", score=7.0)]
+
+    def fake_qwen(task, *args, **kwargs):
+        if task == "resume_project_comparison":
+            return LLMResult(
+                ok=True,
+                data={
+                    "status": "completed",
+                    "most_similar_resume_project": "Career Agent",
+                    "overlap_skills": ["LangGraph"],
+                    "new_skill_value": [],
+                    "duplicate_risk": "high",
+                    "differentiation_opportunities": [],
+                    "upgrade_existing_project_fit": "high",
+                    "fork_new_project_fit": "low",
+                    "comparison_reason": "The GitHub project duplicates the existing agent workflow project.",
+                },
+            )
+        return LLMResult(ok=False, error="unused")
+
+    state = _state()
+    state["user_profile"] = {
+        "projects": [
+            {
+                "name": "Career Agent",
+                "description": "LangGraph agent workflow evaluator",
+                "technical_stack": ["LangGraph"],
+                "skills_demonstrated": ["LangGraph"],
+            }
+        ]
+    }
+    monkeypatch.setattr(project_module, "search_projects", fake_search)
+    monkeypatch.setattr(project_module, "evaluate_project", lambda project, *_: _project(project["name"], score=7.0))
+    monkeypatch.setattr(
+        project_module,
+        "reflect_search_quality",
+        lambda evaluated, memory: {"is_low_quality": False, "quality_score": 8, "flags": [], "summary": "good"},
+    )
+    monkeypatch.setattr(project_module, "call_qwen_json", fake_qwen)
+
+    result = project_module.project_agent(state)
+    project = result["evaluated_projects"][0]
+
+    assert project["resume_project_comparison"]["duplicate_risk"] == "high"
+    assert project["duplicate_resume_risk"] is True
+    assert project["subscores"]["resume_differentiation"] < 7.0
+
+
+def test_project_comparison_new_skill_value_boosts_project(monkeypatch):
+    def fake_search(queries, per_query, include_readme):
+        return [_project("candidate", score=7.0)]
+
+    def fake_qwen(task, *args, **kwargs):
+        if task == "resume_project_comparison":
+            return LLMResult(
+                ok=True,
+                data={
+                    "status": "completed",
+                    "most_similar_resume_project": "Career Agent",
+                    "overlap_skills": ["LangGraph"],
+                    "new_skill_value": ["evaluation", "deployment"],
+                    "duplicate_risk": "low",
+                    "differentiation_opportunities": ["Add benchmark evaluation", "Add deployment workflow"],
+                    "upgrade_existing_project_fit": "medium",
+                    "fork_new_project_fit": "high",
+                    "comparison_reason": "Adds evaluation and deployment capabilities missing from the resume project.",
+                },
+            )
+        return LLMResult(ok=False, error="unused")
+
+    state = _state()
+    state["user_profile"] = {
+        "projects": [{"name": "Career Agent", "description": "LangGraph agent workflow evaluator"}]
+    }
+    monkeypatch.setattr(project_module, "search_projects", fake_search)
+    monkeypatch.setattr(project_module, "evaluate_project", lambda project, *_: _project(project["name"], score=7.0))
+    monkeypatch.setattr(
+        project_module,
+        "reflect_search_quality",
+        lambda evaluated, memory: {"is_low_quality": False, "quality_score": 8, "flags": [], "summary": "good"},
+    )
+    monkeypatch.setattr(project_module, "call_qwen_json", fake_qwen)
+
+    result = project_module.project_agent(state)
+    project = result["evaluated_projects"][0]
+
+    assert project["resume_project_comparison"]["new_skill_value"] == ["evaluation", "deployment"]
+    assert "Add benchmark evaluation" in project["resume_project_comparison"]["differentiation_opportunities"]
+    assert project["subscores"]["modification_potential"] > 6.0
+
+
+def test_project_comparison_failure_marks_project_and_signal(monkeypatch):
+    def fake_search(queries, per_query, include_readme):
+        return [_project("candidate", score=7.0)]
+
+    state = _state()
+    state["user_profile"] = {"projects": [{"name": "Career Agent", "description": "Agent workflow"}]}
+    monkeypatch.setattr(project_module, "search_projects", fake_search)
+    monkeypatch.setattr(project_module, "evaluate_project", lambda project, *_: _project(project["name"], score=7.0))
+    monkeypatch.setattr(
+        project_module,
+        "reflect_search_quality",
+        lambda evaluated, memory: {"is_low_quality": False, "quality_score": 8, "flags": [], "summary": "good"},
+    )
+    monkeypatch.setattr(
+        project_module,
+        "call_qwen_json",
+        lambda *args, **kwargs: LLMResult(ok=False, error="comparison timeout"),
+    )
+
+    result = project_module.project_agent(state)
+
+    assert result["evaluated_projects"][0]["resume_project_comparison"]["status"] == "failed"
+    assert "resume_project_comparison_failed" in result["quality_flags"]["project_search_supervisor_signal"]["recoverable_issues"]
+
+
 def test_project_agent_uses_supervisor_query_instruction():
     queries = project_module.generate_github_queries(
         [{"skill": "rag"}],
@@ -558,9 +941,71 @@ def test_project_agent_uses_supervisor_query_instruction():
     assert "-tutorial" in joined
 
 
+def test_project_agent_query_generation_uses_canonical_terms_and_filters_chinese():
+    queries = project_module.generate_github_queries(
+        [
+            {
+                "skill": "RAG",
+                "canonical_skill": "RAG",
+                "query_terms": ["RAG", '"retrieval augmented generation"', "检索增强生成"],
+                "priority_score": 1.0,
+                "priority_type": "needs_depth",
+                "resume_status": "present_weak",
+            },
+            {
+                "skill": "LangGraph",
+                "canonical_skill": "LangGraph",
+                "query_terms": ["LangGraph"],
+                "priority_score": 0.8,
+                "priority_type": "maintain_strength",
+                "resume_status": "present_strong",
+            },
+        ],
+        "AI Agent Intern",
+        instruction={"focus_skills": ["检索增强生成"], "avoid_patterns": ["tutorial AND course"]},
+    )
+
+    joined = " ".join(queries)
+    assert "RAG" in joined
+    assert "检索增强生成" not in joined
+    assert "-tutorial course" in joined
+    assert " AND " not in f" {joined} "
+
+
+def test_project_agent_queries_prefer_skill_priorities(monkeypatch):
+    calls = {"queries": []}
+
+    def fake_search(queries, per_query, include_readme):
+        calls["queries"].append(queries)
+        return [_project("candidate")]
+
+    state = _state()
+    state["skill_gaps"] = [{"skill": "docker"}]
+    state["skill_priorities"] = [
+        {"skill": "RAG", "priority_score": 0.9, "priority_type": "needs_depth"},
+        {"skill": "LangGraph", "priority_score": 0.7, "priority_type": "maintain_strength"},
+    ]
+    monkeypatch.setattr(project_module, "search_projects", fake_search)
+    monkeypatch.setattr(project_module, "evaluate_project", lambda project, *_: _project(project["name"], score=8.0))
+    monkeypatch.setattr(
+        project_module,
+        "reflect_search_quality",
+        lambda evaluated, memory: {"is_low_quality": False, "quality_score": 8, "flags": [], "summary": "good"},
+    )
+    monkeypatch.setattr(project_module, "call_qwen_json", lambda *args, **kwargs: LLMResult(ok=False, error="unused"))
+
+    project_module.project_agent(state)
+
+    sent = " ".join(query for queries in calls["queries"] for query in queries).lower()
+    assert "rag" in sent
+    assert "langgraph" in sent
+    assert "docker" not in sent
+
+
 def test_career_strategy_context_includes_supervisor_instruction():
     state = _state()
     state["evaluated_projects"] = [_project("candidate", score=8.0)]
+    state["skill_priorities"] = [{"skill": "RAG", "priority_type": "needs_depth", "priority_score": 0.9}]
     state["agent_instructions"] = {
         "career_strategy": {
             "strategy_mode": "use_best_available_with_risk_disclosure",
@@ -573,6 +1018,8 @@ def test_career_strategy_context_includes_supervisor_instruction():
     context = strategy_module.build_compact_strategy_context(state)
 
     instruction = context["supervisor_strategy_instruction"]
+    assert context["skill_priorities"][0]["skill"] == "RAG"
+    assert context["skill_priorities"][0]["priority_type"] == "needs_depth"
     assert instruction["strategy_mode"] == "use_best_available_with_risk_disclosure"
     assert instruction["must_address_risks"] == ["mostly_course_assignments"]
     assert instruction["completion_standard_focus"] == ["manual validation"]

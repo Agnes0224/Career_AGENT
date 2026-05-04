@@ -22,8 +22,10 @@ def final_report_node(state: CareerAgentState) -> CareerAgentState:
     ensure_state_defaults(state)
     state["final_report"] = {
         "target_role": state.get("target_role"),
+        "resume_input_metadata": state.get("resume_input_metadata", {}),
         "user_profile": state.get("user_profile", {}),
         "jd_requirements": state.get("jd_requirements", {}),
+        "skill_priorities": state.get("skill_priorities", []),
         "skill_gaps": state.get("skill_gaps", []),
         "top_projects": state.get("evaluated_projects", [])[:5],
         "career_strategy": state.get("career_strategy", {}),

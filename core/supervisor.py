@@ -154,6 +154,7 @@ def build_supervisor_context(state: CareerAgentState) -> dict:
         "state_completeness": {
             "has_user_profile": bool(state.get("user_profile")),
             "has_jd_requirements": bool(state.get("jd_requirements")),
+            "skill_priority_count": len(state.get("skill_priorities", [])),
             "skill_gap_count": len(state.get("skill_gaps", [])),
             "evaluated_project_count": len(projects),
             "has_career_strategy": bool(state.get("career_strategy")),

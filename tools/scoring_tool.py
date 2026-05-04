@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+from tools.skill_normalizer import canonicalize_skill
+
 
 SCORE_WEIGHTS = {
     "skill_gap_coverage": 0.25,
@@ -51,7 +53,7 @@ def _days_since(date_text: str | None) -> int | None:
 def evaluate_project(project: dict, skill_gaps: list[dict], user_profile: dict, memory_context: dict | None = None) -> dict:
     """Evaluate one GitHub project against role gaps and resume differentiation."""
     memory_context = memory_context or {}
-    gap_skills = [gap["skill"] for gap in skill_gaps]
+    gap_skills = [_skill_display_name(gap) for gap in skill_gaps]
     text = " ".join(
         [
             project.get("name", ""),
@@ -60,7 +62,11 @@ def evaluate_project(project: dict, skill_gaps: list[dict], user_profile: dict, 
             " ".join(project.get("topics") or []),
         ]
     ).lower()
-    covered = [skill for skill in gap_skills if skill.lower() in text]
+    covered = [
+        _skill_display_name(gap)
+        for gap in skill_gaps
+        if _project_covers_skill(text, gap)
+    ]
     existing_project_text = " ".join(p.get("summary", "") for p in user_profile.get("projects", [])).lower()
     duplicate_resume = any(token and token in existing_project_text for token in project.get("name", "").lower().split("-"))
 
@@ -110,6 +116,60 @@ def evaluate_project(project: dict, skill_gaps: list[dict], user_profile: dict, 
         }
     )
     return evaluated
+
+
+def _skill_display_name(skill: dict) -> str:
+    return str(skill.get("display_name") or skill.get("skill") or skill.get("canonical_skill") or "").strip()
+
+
+def _project_covers_skill(project_text: str, skill: dict) -> bool:
+    terms = list(skill.get("query_terms", []) or [])
+    terms.extend([skill.get("skill"), skill.get("canonical_skill"), skill.get("display_name")])
+    if not any(terms):
+        terms = canonicalize_skill(skill).get("query_terms", [])
+    for term in terms:
+        cleaned = str(term or "").strip().strip('"').lower()
+        if cleaned and cleaned in project_text:
+            return True
+    return False
+
+
+def apply_resume_project_comparison(evaluated_project: dict, comparison: dict) -> dict:
+    """Adjust project differentiation scores using LLM resume-project comparison evidence."""
+    adjusted = dict(evaluated_project)
+    adjusted["resume_project_comparison"] = comparison
+    subscores = dict(adjusted.get("subscores", {}))
+
+    status = comparison.get("status", "completed")
+    duplicate_risk = comparison.get("duplicate_risk", "low")
+    new_skill_value = comparison.get("new_skill_value", [])
+    opportunities = comparison.get("differentiation_opportunities", [])
+
+    if status == "failed":
+        subscores["resume_differentiation"] = clamp_score(subscores.get("resume_differentiation", 0) - 0.7)
+    else:
+        if duplicate_risk == "high":
+            subscores["resume_differentiation"] = clamp_score(subscores.get("resume_differentiation", 0) - 3.0)
+        elif duplicate_risk == "medium":
+            subscores["resume_differentiation"] = clamp_score(subscores.get("resume_differentiation", 0) - 1.5)
+        if new_skill_value:
+            subscores["modification_potential"] = clamp_score(subscores.get("modification_potential", 0) + min(len(new_skill_value), 3) * 0.35)
+            subscores["interview_defensibility"] = clamp_score(subscores.get("interview_defensibility", 0) + 0.5)
+        if opportunities:
+            subscores["resume_differentiation"] = clamp_score(subscores.get("resume_differentiation", 0) + min(len(opportunities), 3) * 0.25)
+
+    adjusted["subscores"] = subscores
+    adjusted["duplicate_resume_risk"] = duplicate_risk == "high"
+    adjusted["final_score"] = round(
+        sum(subscores.get(key, evaluated_project.get("subscores", {}).get(key, 0)) * weight for key, weight in SCORE_WEIGHTS.items()),
+        2,
+    )
+    adjusted["evaluation_reason"] = adjusted.get("evaluation_reason", "")
+    if status == "failed":
+        adjusted["evaluation_reason"] += "; resume project comparison failed"
+    elif duplicate_risk in {"medium", "high"}:
+        adjusted["evaluation_reason"] += f"; {duplicate_risk} overlap with resume project"
+    return adjusted
 
 
 def _build_reason(covered: list[str], course_risk: dict, days_since_update: int | None, repeated: bool, rejected: bool) -> str:
@@ -260,6 +320,11 @@ def build_project_search_supervisor_signal(
     flags = list(reflection.get("flags", []))
     blocking = [flag for flag in flags if flag in {"no_projects_found", "readme_too_empty", "top_score_too_low"}]
     recoverable = [flag for flag in flags if flag not in set(blocking)]
+    if evaluated_projects and all(
+        project.get("resume_project_comparison", {}).get("status") == "failed"
+        for project in evaluated_projects
+    ):
+        recoverable.append("resume_project_comparison_failed")
     minimum_viable = top_score >= 6.0 and "top_score_too_low" not in flags
 
     if reflection.get("quality_score", 0) >= 8 and top_score >= 7.5 and not flags:

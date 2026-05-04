@@ -7,7 +7,6 @@ import logging
 import re
 from dataclasses import dataclass
 from typing import Any
-from openai import OpenAI
 
 from core.config import (
     DASHSCOPE_API_KEY,
@@ -55,6 +54,11 @@ def call_qwen_json(
     """
     if not QWEN_ENABLED:
         return LLMResult(ok=False, error="Qwen disabled or DASHSCOPE_API_KEY is not set.")
+
+    try:
+        from openai import OpenAI
+    except ImportError as exc:
+        return LLMResult(ok=False, error=f"OpenAI SDK is not installed: {exc}")
 
     messages = [
         {

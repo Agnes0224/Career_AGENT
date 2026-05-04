@@ -8,6 +8,7 @@ import streamlit as st
 
 from core.config import DATA_DIR, QWEN_MODEL
 from core.graph import run_career_agent
+from tools.resume_file_tool import extract_resume_file, manual_resume_metadata
 
 
 st.set_page_config(page_title="Career Agent", layout="wide")
@@ -303,6 +304,26 @@ def _render_llm_supervisor(report: dict) -> None:
         st.json(instructions)
 
 
+def _render_skill_priorities(report: dict) -> None:
+    st.subheader("Skill priorities")
+    priorities = report.get("skill_priorities", report.get("skill_gaps", []))
+    if not priorities:
+        st.info("No skill priorities were produced.")
+        return
+    rows = [
+        {
+            "skill": item.get("skill"),
+            "canonical_skill": item.get("canonical_skill", item.get("skill")),
+            "resume_status": item.get("resume_status"),
+            "priority_type": item.get("priority_type"),
+            "priority_score": item.get("priority_score", item.get("priority")),
+            "query_terms": ", ".join(str(term) for term in item.get("query_terms", [])[:5]),
+        }
+        for item in priorities
+    ]
+    st.dataframe(rows, width="stretch")
+
+
 def _render_agent_traces(report: dict) -> None:
     st.subheader("Expert agent traces")
     quality = report.get("quality_flags", {})
@@ -386,11 +407,30 @@ with st.sidebar:
     st.header("Inputs")
     use_sample = st.checkbox("Use sample data", value=True)
     target_role = st.text_input("Target role", value="AI Agent Intern")
+    resume_upload = st.file_uploader("Upload resume", type=["pdf", "txt"])
 
 default_resume = _load_sample_resume() if use_sample else ""
 default_jds = _load_sample_jobs() if use_sample else ""
 
-resume_text = st.text_area("Resume text", value=default_resume, height=260)
+resume_source_text = default_resume
+resume_metadata = manual_resume_metadata(default_resume)
+if resume_upload is not None:
+    try:
+        extraction = extract_resume_file(resume_upload, resume_upload.name)
+    except Exception as exc:
+        st.error(f"Could not extract resume text: {exc}")
+        st.stop()
+    resume_source_text = extraction.text
+    resume_metadata = extraction.metadata
+    if resume_metadata.get("extraction_warning"):
+        st.warning(resume_metadata["extraction_warning"])
+
+resume_text = st.text_area("Resume text", value=resume_source_text, height=260)
+if resume_upload is None:
+    resume_metadata = manual_resume_metadata(resume_text)
+else:
+    resume_metadata = {**resume_metadata, "char_count": len(resume_text)}
+
 jd_blob = st.text_area("Job descriptions", value=default_jds, height=260)
 user_feedback_raw = st.text_area("Optional feedback JSON", value="", height=100)
 
@@ -408,6 +448,7 @@ if st.button("Evaluate projects", type="primary"):
         result = run_career_agent(
             {
                 "resume_text": resume_text,
+                "resume_input_metadata": resume_metadata,
                 "jd_texts": jd_texts,
                 "target_role": target_role,
                 "user_feedback": feedback,
@@ -419,8 +460,7 @@ if st.button("Evaluate projects", type="primary"):
     if github_error:
         st.error(github_error)
 
-    st.subheader("Skill gaps")
-    st.dataframe(report.get("skill_gaps", []), width="stretch")
+    _render_skill_priorities(report)
 
     top_projects = report.get("top_projects", [])
     _render_llm_status(report)

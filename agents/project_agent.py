@@ -5,15 +5,24 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict, ValidationError
+
 from core.config import DEFAULT_SEARCH_LIMIT
 from core.schema import CareerAgentState, add_message, ensure_state_defaults
 from tools.github_tool import GitHubAPIError, sanitize_github_query, search_projects
 from tools.llm_tool import call_qwen_json, qwen_status
-from tools.scoring_tool import build_project_search_supervisor_signal, evaluate_project, reflect_search_quality
+from tools.scoring_tool import (
+    apply_resume_project_comparison,
+    build_project_search_supervisor_signal,
+    evaluate_project,
+    reflect_search_quality,
+)
+from tools.skill_normalizer import canonicalize_skill
 
 logger = logging.getLogger(__name__)
 
 MAX_SEARCH_ROUNDS = 3
+MAX_COMPARISON_PROJECTS = 12
 ALLOWED_REACT_ACTIONS = {
     "generate_queries",
     "search_github",
@@ -25,16 +34,47 @@ ALLOWED_REACT_ACTIONS = {
 }
 
 
+class ResumeProjectComparison(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: str
+    most_similar_resume_project: str = ""
+    overlap_skills: list[str] = []
+    new_skill_value: list[str] = []
+    duplicate_risk: str = "low"
+    differentiation_opportunities: list[str] = []
+    upgrade_existing_project_fit: str = ""
+    fork_new_project_fit: str = ""
+    comparison_reason: str = ""
+
+
+def _comparison_response_format() -> dict[str, Any]:
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "resume_project_comparison",
+            "strict": True,
+            "schema": ResumeProjectComparison.model_json_schema(),
+        },
+    }
+
+
 def generate_github_queries(
     skill_gaps: list[dict],
     target_role: str,
     retry_index: int = 0,
     instruction: dict | None = None,
 ) -> list[str]:
-    """Generate GitHub search queries from top skill gaps and target role."""
+    """Generate GitHub search queries from priority-ranked, canonicalized skills."""
     instruction = instruction or {}
-    focus_skills = [str(skill) for skill in instruction.get("focus_skills", []) if str(skill).strip()]
-    skills = focus_skills[:5] or [gap["skill"] for gap in skill_gaps[:5]] or ["langgraph", "rag", "agent"]
+    focus_skills = [_canonical_query_term(skill) for skill in instruction.get("focus_skills", [])]
+    focus_skills = [skill for skill in focus_skills if skill]
+    ranked_skills = _ranked_query_terms(skill_gaps)
+    skills = focus_skills[:5] or ranked_skills or ["LangGraph", "RAG", "agent"]
+    weak_skills = _ranked_query_terms(
+        [gap for gap in skill_gaps if gap.get("resume_status") in {"missing", "present_weak"}]
+    ) or skills
+    agent_context = _agent_context_terms(skill_gaps)
     role_terms = sanitize_github_query(target_role or "ai agent internship")
     strategy = sanitize_github_query(str(instruction.get("search_strategy", "") or ""))
     avoid_terms = [sanitize_github_query(str(term)) for term in instruction.get("avoid_patterns", [])]
@@ -42,15 +82,15 @@ def generate_github_queries(
     avoid_suffix = " ".join(f"-{term}" for term in avoid_terms[:4])
     if retry_index == 0:
         queries = [
-            f'({" ".join(skills[:3])}) {role_terms} in:readme language:Python',
-            f'"AI agent" {" ".join(skills[:2])} in:readme stars:10..5000 language:Python',
-            f'LangGraph {" ".join(skills[:3])} in:readme language:Python',
+            f'{" ".join(skills[:3])} portfolio {role_terms} in:readme language:Python pushed:>2024-01-01',
+            f'{" ".join(weak_skills[:2])} implementation agent in:readme stars:10..5000 language:Python',
+            f'{" ".join(agent_context[:3])} in:readme language:Python',
         ]
     else:
         queries = [
-            f'{" ".join(skills[:4])} project in:readme language:Python pushed:>2024-01-01',
+            f'{" ".join(weak_skills[:4])} project in:readme language:Python pushed:>2024-01-01',
             f'agent evaluation {" ".join(skills[:3])} in:readme stars:5..2000',
-            f'RAG multi-agent {" ".join(skills[:2])} portfolio in:readme language:Python',
+            f'RAG multi-agent {" ".join(agent_context[:2])} portfolio in:readme language:Python',
         ]
     if strategy:
         queries[0] = f"{queries[0]} {strategy}"
@@ -58,6 +98,54 @@ def generate_github_queries(
         queries = [f"{query} {avoid_suffix}" for query in queries]
     sanitized = [sanitize_github_query(query) for query in queries]
     return [query for query in sanitized if query]
+
+
+def _ranked_query_terms(skill_priorities: list[dict]) -> list[str]:
+    terms: list[str] = []
+    for item in sorted(skill_priorities, key=lambda skill: skill.get("priority_score", skill.get("priority", 0)), reverse=True):
+        for term in _query_terms_for_priority(item):
+            if term not in terms:
+                terms.append(term)
+            if len(terms) >= 6:
+                return terms
+    return terms
+
+
+def _query_terms_for_priority(item: dict) -> list[str]:
+    candidates = item.get("query_terms") or []
+    if not candidates:
+        candidates = canonicalize_skill(item).get("query_terms", [])
+    cleaned = [_clean_query_term(term) for term in candidates]
+    cleaned = [term for term in cleaned if term]
+    if cleaned:
+        return cleaned[:2]
+    fallback = _clean_query_term(item.get("canonical_skill") or item.get("skill") or "")
+    return [fallback] if fallback else []
+
+
+def _canonical_query_term(skill: str) -> str:
+    terms = canonicalize_skill(skill).get("query_terms", [])
+    for term in terms:
+        cleaned = _clean_query_term(term)
+        if cleaned:
+            return cleaned
+    return _clean_query_term(skill)
+
+
+def _clean_query_term(term: str) -> str:
+    text = sanitize_github_query(str(term or "").strip())
+    if not text or not text.isascii():
+        return ""
+    return text
+
+
+def _agent_context_terms(skill_priorities: list[dict]) -> list[str]:
+    terms = _ranked_query_terms(skill_priorities)
+    defaults = ["agent", "RAG", "LangGraph", "evaluation", "tool calling", "FastAPI"]
+    for term in defaults:
+        if term not in terms:
+            terms.append(term)
+    return terms[:6]
 
 
 def _trace(trace: list[dict], round_number: int, action: str, observation: dict[str, Any]) -> None:
@@ -70,12 +158,106 @@ def _filter_rejected(candidates: list[dict], memory: dict) -> list[dict]:
 
 
 def _score_candidates(candidates: list[dict], state: CareerAgentState, memory: dict) -> list[dict]:
+    skill_targets = _skill_targets(state)
     evaluated = [
-        evaluate_project(project, state.get("skill_gaps", []), state.get("user_profile", {}), memory)
+        evaluate_project(project, skill_targets, state.get("user_profile", {}), memory)
         for project in candidates
     ]
+    evaluated = _compare_against_resume_projects(evaluated, state)
     evaluated.sort(key=lambda project: project.get("final_score", 0), reverse=True)
     return evaluated
+
+
+def _compare_against_resume_projects(evaluated: list[dict], state: CareerAgentState) -> list[dict]:
+    resume_projects = state.get("user_profile", {}).get("projects", [])
+    if not resume_projects:
+        return [
+            {**project, "resume_project_comparison": {"status": "skipped", "duplicate_risk": "low"}}
+            for project in evaluated
+        ]
+
+    compared = []
+    for index, project in enumerate(evaluated):
+        if index >= MAX_COMPARISON_PROJECTS:
+            compared.append(
+                {**project, "resume_project_comparison": {"status": "skipped", "duplicate_risk": "low"}}
+            )
+            continue
+        comparison = _llm_compare_resume_project(project, resume_projects, state)
+        compared.append(apply_resume_project_comparison(project, comparison))
+    return compared
+
+
+def _llm_compare_resume_project(project: dict, resume_projects: list[dict], state: CareerAgentState) -> dict:
+    payload = {
+        "target_role": state.get("target_role", ""),
+        "skill_priorities": _skill_targets(state)[:8],
+        "resume_projects": [_compact_resume_project(project) for project in resume_projects[:8]],
+        "github_project": _compact_github_project(project),
+        "decision_goal": (
+            "Judge whether this GitHub project duplicates existing resume projects, "
+            "adds new portfolio value, or suggests upgrading an existing project."
+        ),
+    }
+    result = call_qwen_json(
+        "resume_project_comparison",
+        (
+            "Compare structured resume projects against one GitHub project. Return JSON only. "
+            "Use duplicate_risk low, medium, or high. Do not invent metrics."
+        ),
+        payload,
+        max_tokens=1200,
+        response_format=_comparison_response_format(),
+    )
+    if not result.ok or not result.data:
+        return {
+            "status": "failed",
+            "duplicate_risk": "low",
+            "comparison_reason": result.error or "Qwen comparison returned no data.",
+        }
+    try:
+        comparison = ResumeProjectComparison.model_validate(result.data).model_dump()
+    except ValidationError as exc:
+        return {
+            "status": "failed",
+            "duplicate_risk": "low",
+            "comparison_reason": f"Comparison schema validation failed: {exc}",
+        }
+    if comparison.get("duplicate_risk") not in {"low", "medium", "high"}:
+        comparison["duplicate_risk"] = "low"
+    comparison["status"] = "completed"
+    return comparison
+
+
+def _compact_resume_project(project: dict) -> dict:
+    return {
+        "name": project.get("name", ""),
+        "description": project.get("description") or project.get("summary", ""),
+        "role": project.get("role", ""),
+        "problem": project.get("problem", ""),
+        "technical_stack": project.get("technical_stack", project.get("skills", []))[:12],
+        "agent_patterns": project.get("agent_patterns", [])[:8],
+        "responsibilities": project.get("responsibilities", [])[:8],
+        "achievements": project.get("achievements", [])[:8],
+        "difficulty": project.get("difficulty", [])[:6],
+        "skills_demonstrated": project.get("skills_demonstrated", project.get("skills", []))[:12],
+        "maturity": project.get("maturity", ""),
+        "resume_value": project.get("resume_value", ""),
+    }
+
+
+def _compact_github_project(project: dict) -> dict:
+    return {
+        "name": project.get("full_name") or project.get("name", ""),
+        "description": project.get("description", ""),
+        "topics": project.get("topics", [])[:12],
+        "covered_skill_gaps": project.get("covered_skill_gaps", []),
+        "evaluation_reason": project.get("evaluation_reason", ""),
+        "subscores": project.get("subscores", {}),
+        "readme_excerpt": str(project.get("readme", ""))[:1200],
+        "stars": project.get("stargazers_count", 0),
+        "updated_at": project.get("updated_at"),
+    }
 
 
 def _quality_value(reflection: dict) -> float:
@@ -93,7 +275,7 @@ def _qwen_refine_queries(
         "required_action": "refine_queries",
         "current_queries": current_queries,
         "search_reflection": reflection,
-        "skill_gaps": state.get("skill_gaps", [])[:8],
+        "skill_priorities": _skill_targets(state)[:8],
         "target_role": state.get("target_role", ""),
         "round": round_index + 1,
     }
@@ -151,7 +333,7 @@ def project_agent(state: CareerAgentState) -> CareerAgentState:
         for round_index in range(MAX_SEARCH_ROUNDS):
             round_number = round_index + 1
             queries = next_queries or generate_github_queries(
-                state.get("skill_gaps", []),
+                _skill_targets(state),
                 state.get("target_role", ""),
                 round_index,
                 project_instruction,
@@ -204,7 +386,7 @@ def project_agent(state: CareerAgentState) -> CareerAgentState:
             refined, refine_meta = _qwen_refine_queries(queries, reflection, state, round_index)
             if refined is None:
                 refined = generate_github_queries(
-                    state.get("skill_gaps", []),
+                    _skill_targets(state),
                     state.get("target_role", ""),
                     round_index + 1,
                     project_instruction,
@@ -261,3 +443,7 @@ def project_agent(state: CareerAgentState) -> CareerAgentState:
         logger.debug("COMPLETED project_agent - Error occurred")
         logger.debug("=" * 60)
         return add_message(state, "project_agent", f"GitHub API error: {exc}")
+
+
+def _skill_targets(state: CareerAgentState) -> list[dict]:
+    return state.get("skill_priorities") or state.get("skill_gaps", [])
